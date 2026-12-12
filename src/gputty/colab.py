@@ -377,6 +377,11 @@ def cmd_rm(args: list[str]):
     if args == ["--all"]:
         ids = [runtime_id(r) for r in list_runtimes()]
     elif args:
+        # The DELETE below uses allowMissing, which succeeds for any ID, so check
+        # against every assigned runtime (not just connectable ones) first.
+        known = {runtime_id(r) for r in api("GET", "/v1beta/runtimes").get("runtimes", [])}
+        if unknown := [a for a in args if a not in known]:
+            die(f"no such runtime: {', '.join(unknown)} (see `gputty colab ls`)")
         ids = args
     else:
         rts = list_runtimes()
