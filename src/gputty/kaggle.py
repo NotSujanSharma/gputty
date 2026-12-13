@@ -41,13 +41,20 @@ from pathlib import Path
 
 # Kaggle's front end 404s some default urllib requests (seen with Python 3.14),
 # so every request carries our own User-Agent.
-from ._common import USER_AGENT, config_dir, die, info, interact, parse_command, write_private, write_stdout
+from ._common import (
+    HTTP_TIMEOUT, USER_AGENT, Outbox, config_dir, die, info, interact, parse_command, write_private, write_stdout,
+)
 
 CONFIG_DIR = config_dir("kaggle", legacy="kaggle-term")
 SESSIONS_FILE = CONFIG_DIR / "sessions.json"
 API = "https://api.kaggle.com/v1"
 NOTEBOOK_SLUG = "gputty"
 SHAPES = {"--gpu": "NvidiaTeslaT4", "--tpu": "TpuV5E8"}
+# Kaggle ends interactive sessions after at most 12 hours. A session we can't reach
+# (Kaggle errors, a pending start) is kept until then rather than forgotten.
+MAX_SESSION_SECONDS = 12 * 3600
+# How long to wait for the kernel to run the boot code before giving up.
+KERNEL_REPLY_TIMEOUT = 60
 
 # Runs inside the Kaggle kernel: registers a comm target that forks a tmux client
 # on a PTY and streams it back. The tmux session outlives the client, so a later
@@ -146,7 +153,7 @@ def call(service: str, method: str, body: dict) -> dict:
                  "User-Agent": USER_AGENT},
     )
     try:
-        with urllib.request.urlopen(req) as r:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
             text = r.read()
             return json.loads(text) if text else {}
     except urllib.error.HTTPError as e:
@@ -202,18 +209,35 @@ def create_session(slug: str, machine: str, internet: bool) -> dict:
                 raise
             time.sleep(5)
     sid = op.get("metadata", {}).get("kernelSessionId")
+    s = {"id": sid, "url": None, "machine": machine or "CPU", "notebook": slug, "internet": internet,
+         "started": int(time.time()), "op": op.get("name")}
+    # Record the session right away, so `ls` and `rm` know about it even if we stop
+    # waiting (Ctrl-C, a network error) while it's still starting.
+    if sid is not None:
+        save_sessions([*load_sessions(), s])
     deadline = time.time() + 600
-    while not op.get("done"):
-        if time.time() > deadline:
-            die(f"session {sid} did not start within 10 minutes")
-        time.sleep(3)
-        op = call("common.OperationsService", "GetOperation", {"name": op["name"]})
+    try:
+        while not op.get("done"):
+            if time.time() > deadline:
+                die(f"session {sid} did not start within 10 minutes. `gputty kaggle ls` shows it if it "
+                    f"starts later; `gputty kaggle rm {sid}` stops it.")
+            time.sleep(3)
+            op = call("common.OperationsService", "GetOperation", {"name": op["name"]})
+    except KeyboardInterrupt:
+        if sid is not None:
+            info(f"\nStopped waiting. Session {sid} may still be starting: `gputty kaggle ls` shows it, "
+                 f"`gputty kaggle rm {sid}` stops it.")
+        raise
     if op.get("error"):
+        forget_session(sid)
         die(f"session failed to start: {op['error'].get('message', op['error'])}")
     url = op.get("response", {}).get("jupyterUrl")
     if not url:
         die(f"session started but no Jupyter URL was returned: {op}")
-    return {"id": sid, "url": url, "machine": machine or "CPU", "notebook": slug, "started": int(time.time())}
+    s["url"] = url
+    s.pop("op")
+    update_session(s)
+    return s
 
 
 def cancel_session(sid: int):
@@ -234,6 +258,16 @@ def save_sessions(sessions: list[dict]):
     write_private(SESSIONS_FILE, sessions)
 
 
+def update_session(s: dict):
+    """Save s, replacing the saved session with the same ID (or adding it)."""
+    others = [x for x in load_sessions() if x["id"] != s["id"]]
+    save_sessions([*others, s])
+
+
+def forget_session(sid):
+    save_sessions([x for x in load_sessions() if x["id"] != sid])
+
+
 def jupyter(url: str, path: str, method: str = "GET"):
     req = urllib.request.Request(url + path, method=method, data=b"" if method == "POST" else None,
                                  headers={"User-Agent": USER_AGENT})
@@ -241,20 +275,71 @@ def jupyter(url: str, path: str, method: str = "GET"):
         return json.loads(r.read() or b"null")
 
 
-def alive(s: dict) -> bool:
-    """Whether the session's Jupyter server still answers. A network failure on our
+def too_old(s: dict) -> bool:
+    return time.time() - s.get("started", 0) > MAX_SESSION_SECONDS
+
+
+def finish_pending(s: dict) -> bool | None:
+    """For a session saved while it was still starting: ask Kaggle whether it has
+    started since. Fills in its URL and returns True once it has, False if it
+    failed, None if it's still starting or Kaggle can't tell us right now."""
+    if not s.get("op"):
+        return None
+    try:
+        op = call("common.OperationsService", "GetOperation", {"name": s["op"]})
+    except KaggleError as e:
+        return False if e.status == 404 else None
+    except (urllib.error.URLError, TimeoutError):
+        return None
+    if not op.get("done"):
+        return None
+    url = op.get("response", {}).get("jupyterUrl")
+    if op.get("error") or not url:
+        return False
+    s["url"] = url
+    s.pop("op")
+    return True
+
+
+def alive(s: dict) -> bool | None:
+    """Whether the session's Jupyter server still answers: True, False when it
+    clearly says the session is gone (a 4xx answer), or None when we can't tell
+    (Kaggle errors, timeouts, a session still starting). A network failure on our
     side raises instead, so an offline machine never forgets running sessions."""
+    if not s.get("url"):
+        state = finish_pending(s)
+        if state is not True:
+            return state
     try:
         jupyter(s["url"], "/api/status")
         return True
-    except urllib.error.HTTPError:
-        return False
+    except urllib.error.HTTPError as e:
+        # 429 and 5xx are Kaggle having a bad moment, not proof the session ended.
+        return None if e.code == 429 or e.code >= 500 else False
+    except TimeoutError:
+        return None
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, TimeoutError):
+            return None
+        raise
 
 
-def live_sessions() -> list[dict]:
-    sessions = [s for s in load_sessions() if alive(s)]
-    save_sessions(sessions)
-    return sessions
+def live_sessions(include_unknown: bool = False) -> list[dict]:
+    """Saved sessions that are still up. Sessions we can't check right now stay
+    saved (until Kaggle's run-time limit) and are listed only with include_unknown,
+    each marked with "unknown": True."""
+    keep, result = [], []
+    for s in load_sessions():
+        state = alive(s)
+        if state is False or (state is None and too_old(s)):
+            continue
+        keep.append(s)
+        if state is True:
+            result.append(s)
+        elif include_unknown:
+            result.append({**s, "unknown": True})
+    save_sessions(keep)
+    return result
 
 
 def age(s: dict) -> str:
@@ -276,6 +361,16 @@ def shell_kernel(s: dict) -> str:
     return kernels[0]["id"] if kernels else jupyter(s["url"], "/api/kernels", "POST")["id"]
 
 
+def parse_msg(raw) -> dict:
+    """A Jupyter websocket message as a dict, or {} for anything we can't read
+    (such as a binary frame meant for another client of the same kernel)."""
+    try:
+        m = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return m if isinstance(m, dict) else {}
+
+
 def jmsg(msg_type: str, content: dict, session: str) -> dict:
     return {
         "header": {"msg_id": uuid.uuid4().hex, "msg_type": msg_type, "username": "gputty",
@@ -295,11 +390,20 @@ async def attach(s: dict):
         boot = jmsg("execute_request", {"code": BOOT, "silent": True, "store_history": False,
                                         "user_expressions": {}, "allow_stdin": False, "stop_on_error": True}, sess)
         await ws.send(json.dumps(boot))
+        deadline = time.monotonic() + KERNEL_REPLY_TIMEOUT
         while True:
-            m = json.loads(await ws.recv())
-            if m["msg_type"] == "execute_reply" and m["parent_header"].get("msg_id") == boot["header"]["msg_id"]:
-                if m["content"]["status"] != "ok":
-                    die(f"failed to start shell in kernel: {m['content'].get('evalue')}")
+            try:
+                raw = await asyncio.wait_for(ws.recv(), max(0.0, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                die(f"the session's kernel didn't answer within {KERNEL_REPLY_TIMEOUT} seconds. "
+                    "It may be busy running a cell (for example from an editor connected with "
+                    "`gputty kaggle server`); try again once it's idle.")
+            m = parse_msg(raw)
+            if (m.get("msg_type") == "execute_reply"
+                    and m.get("parent_header", {}).get("msg_id") == boot["header"]["msg_id"]):
+                content = m.get("content", {})
+                if content.get("status") != "ok":
+                    die(f"failed to start shell in kernel: {content.get('evalue')}")
                 break
 
         comm_id = uuid.uuid4().hex
@@ -310,25 +414,31 @@ async def attach(s: dict):
         info(f"Connected to Kaggle session {s['id']} ({s['machine']})  (Enter ~. to detach)\r")
         shell_closed = False
 
+        outbox = Outbox(ws)
+
         def send(data: dict):
-            asyncio.ensure_future(ws.send(json.dumps(jmsg("comm_msg", {"comm_id": comm_id, "data": data}, sess))))
+            outbox.put(json.dumps(jmsg("comm_msg", {"comm_id": comm_id, "data": data}, sess)))
 
         async def pump_output():
             nonlocal shell_closed
             async for raw in ws:
-                m = json.loads(raw)
-                c = m.get("content", {})
-                if c.get("comm_id") != comm_id:
+                m = parse_msg(raw)
+                c = m.get("content")
+                if not isinstance(c, dict) or c.get("comm_id") != comm_id:
                     continue
-                if m["msg_type"] == "comm_msg" and "o" in c.get("data", {}):
-                    write_stdout(base64.b64decode(c["data"]["o"]))
-                elif m["msg_type"] == "comm_close":
+                data = c.get("data")
+                if m.get("msg_type") == "comm_msg" and isinstance(data, dict) and isinstance(data.get("o"), str):
+                    write_stdout(base64.b64decode(data["o"]))
+                elif m.get("msg_type") == "comm_close":
                     shell_closed = True
                     break
 
-        detached = await interact(lambda data: send({"i": base64.b64encode(data).decode()}),
-                                  lambda cols, rows: send({"r": [rows, cols]}),
-                                  pump_output)
+        try:
+            detached = await interact(lambda data: send({"i": base64.b64encode(data).decode()}),
+                                      lambda cols, rows: send({"r": [rows, cols]}),
+                                      pump_output)
+        finally:
+            await outbox.close()
         try:
             await ws.send(json.dumps(jmsg("comm_close", {"comm_id": comm_id, "data": {}}, sess)))
         except Exception:
@@ -342,11 +452,13 @@ def report_disconnect(s: dict, detached: bool, shell_closed: bool):
         try:
             up = alive(s)
         except Exception:
+            up = None
+        if up is None:
             info(f"\nConnection lost, and Kaggle can't be reached right now. If session {sid} is still up, "
                  "`gputty kaggle` reattaches to your shell once you're back online.")
             return
         if not up:
-            save_sessions([x for x in load_sessions() if x["id"] != sid])
+            forget_session(sid)
             info(f"\nKaggle session {sid} has ended (stopped, or hit its idle or run-time limit).")
             return
     if detached:
@@ -383,14 +495,15 @@ def get_session(args: list[str]) -> dict:
     want = machine or "CPU"
     s = None
     if not new:
+        # Sessions saved before 0.3.1 have no "internet" field; they all had internet on.
         s = next((x for x in live_sessions() if x["machine"] == want
+                  and x.get("internet", True) == internet
                   and (notebook is None or x["notebook"] == notebook)), None)
     if s is None:
         if notebook is None:
             notebook = f"{username()}/{NOTEBOOK_SLUG}"
             ensure_notebook(notebook)
         s = create_session(notebook, machine, internet)
-        save_sessions(load_sessions() + [s])
     return s
 
 
@@ -420,19 +533,31 @@ def cmd_server(args: list[str]):
 
 
 def cmd_ls():
-    sessions = live_sessions()
+    sessions = live_sessions(include_unknown=True)
     if not sessions:
         print("No running sessions started by gputty.")
     for s in sessions:
-        print(f"{s['id']}  {s['machine']:14} {s['notebook']}  up {age(s)}")
+        note = ""
+        if s.get("unknown"):
+            note = "  (still starting)" if not s.get("url") else "  (not answering right now)"
+        print(f"{s['id']}  {s['machine']:14} {s['notebook']}  up {age(s)}{note}")
 
 
 def cmd_rm(args: list[str]):
-    sessions = live_sessions()
+    if "--all" in args and args != ["--all"]:
+        die("use either --all or session IDs, not both")
+    ids = []
+    for a in args if args != ["--all"] else []:
+        if not a.isdigit():
+            die(f"{a!r} is not a session ID (see `gputty kaggle ls`)")
+        ids.append(int(a))
+    sessions = live_sessions(include_unknown=True)
     if args == ["--all"]:
         targets = sessions
-    elif args:
-        targets = [s for s in sessions if str(s["id"]) in args] or [{"id": int(a)} for a in args]
+    elif ids:
+        # Stop every ID given, including ones gputty didn't start or no longer lists.
+        known = {int(s["id"]): s for s in sessions}
+        targets = [known.get(i, {"id": i}) for i in dict.fromkeys(ids)]
     elif len(sessions) == 1:
         targets = sessions
     else:

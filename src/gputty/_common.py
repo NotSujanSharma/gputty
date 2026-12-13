@@ -15,6 +15,8 @@ from typing import Awaitable, Callable, NoReturn
 from . import __version__
 
 USER_AGENT = f"gputty/{__version__}"
+# Seconds to wait for any single HTTP request, so a bad network can't hang a command.
+HTTP_TIMEOUT = 90
 
 
 class Fatal(Exception):
@@ -122,6 +124,42 @@ async def interact(
         loop.remove_signal_handler(signal.SIGWINCH)
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
     return detached
+
+
+class Outbox:
+    """Sends text messages on a websocket one at a time, in the order they were queued.
+
+    Keeps a reference to its sender task (so it can't be garbage collected mid-send)
+    and collects its error if the connection drops, so nothing is lost or logged.
+    """
+
+    def __init__(self, ws):
+        self._ws = ws
+        self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._task = asyncio.create_task(self._run())
+
+    def put(self, text: str):
+        self._queue.put_nowait(text)
+
+    async def _run(self):
+        while True:
+            text = await self._queue.get()
+            try:
+                await self._ws.send(text)
+            finally:
+                self._queue.task_done()
+
+    async def close(self, flush_timeout: float = 2):
+        """Send what's still queued (briefly), then stop the sender task."""
+        if not self._task.done():
+            # Stop waiting early if the sender dies (connection closed) before the queue empties.
+            joined = asyncio.create_task(self._queue.join())
+            await asyncio.wait({joined, self._task}, timeout=flush_timeout,
+                               return_when=asyncio.FIRST_COMPLETED)
+            joined.cancel()
+        self._task.cancel()
+        with contextlib.suppress(BaseException):
+            await self._task
 
 
 def write_stdout(data: bytes):

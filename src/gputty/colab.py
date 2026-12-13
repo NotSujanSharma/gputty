@@ -42,7 +42,9 @@ import uuid
 import webbrowser
 import zipfile
 
-from ._common import config_dir, die, info, interact, parse_command, write_private, write_stdout
+from ._common import (
+    HTTP_TIMEOUT, Outbox, config_dir, die, info, interact, parse_command, write_private, write_stdout,
+)
 
 CONFIG_DIR = config_dir("colab", legacy="colab-term")
 CLIENT_FILE = CONFIG_DIR / "client.json"
@@ -57,6 +59,7 @@ VSIX_URL = (
     "publishers/google/vsextensions/colab/latest/vspackage"
 )
 CLIENT_AGENT = {"X-Colab-Client-Agent": "vscode"}
+LOGIN_HINT = "Run: gputty colab login"
 
 
 # --------------------------------------------------------------------------- #
@@ -65,7 +68,7 @@ CLIENT_AGENT = {"X-Colab-Client-Agent": "vscode"}
 
 def cmd_setup():
     info("Downloading the Colab VS Code extension package to read its OAuth client config…")
-    with urllib.request.urlopen(VSIX_URL) as r:
+    with urllib.request.urlopen(VSIX_URL, timeout=HTTP_TIMEOUT) as r:
         raw = r.read()
     if raw[:2] == b"\x1f\x8b":
         raw = gzip.decompress(raw)
@@ -89,13 +92,27 @@ def load_client() -> dict:
 # Auth
 # --------------------------------------------------------------------------- #
 
+class TokenError(Exception):
+    """Google's token endpoint refused a request."""
+
+    def __init__(self, status: int, error: str, detail: str):
+        super().__init__(f"{status} {detail}")
+        self.status = status
+        self.error = error
+
+
 def post_form(url: str, data: dict) -> dict:
     req = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode())
     try:
-        with urllib.request.urlopen(req) as r:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
-        die(f"token request failed: {e.code} {e.read().decode(errors='replace')}")
+        detail = e.read().decode(errors="replace")
+        try:
+            error = json.loads(detail).get("error", "")
+        except (ValueError, AttributeError):
+            error = ""
+        raise TokenError(e.code, error if isinstance(error, str) else "", detail) from None
 
 
 def cmd_login():
@@ -147,14 +164,17 @@ def cmd_login():
 
     if result.get("state") != state or "code" not in result:
         die(f"sign-in failed: {result.get('error', 'state mismatch')}")
-    tok = post_form(TOKEN_URL, {
-        "client_id": client["client_id"],
-        "client_secret": client["client_secret"],
-        "code": result["code"],
-        "code_verifier": verifier,
-        "grant_type": "authorization_code",
-        "redirect_uri": redirect,
-    })
+    try:
+        tok = post_form(TOKEN_URL, {
+            "client_id": client["client_id"],
+            "client_secret": client["client_secret"],
+            "code": result["code"],
+            "code_verifier": verifier,
+            "grant_type": "authorization_code",
+            "redirect_uri": redirect,
+        })
+    except TokenError as e:
+        die(f"token request failed: {e}")
     if "refresh_token" not in tok:
         die("no refresh token returned")
     tok["expiry"] = time.time() + tok.get("expires_in", 3600)
@@ -165,16 +185,28 @@ def cmd_login():
 def access_token() -> str:
     if not CREDS_FILE.exists():
         die("not signed in. Run: gputty colab login")
-    creds = json.loads(CREDS_FILE.read_text())
-    if creds.get("expiry", 0) - 60 > time.time():
+    try:
+        creds = json.loads(CREDS_FILE.read_text())
+        refresh_token = creds["refresh_token"]
+    except (ValueError, KeyError, TypeError):
+        die(f"your saved Google sign-in is unreadable. {LOGIN_HINT}")
+    if creds.get("expiry", 0) - 60 > time.time() and creds.get("access_token"):
         return creds["access_token"]
     client = load_client()
-    tok = post_form(TOKEN_URL, {
-        "client_id": client["client_id"],
-        "client_secret": client["client_secret"],
-        "refresh_token": creds["refresh_token"],
-        "grant_type": "refresh_token",
-    })
+    try:
+        tok = post_form(TOKEN_URL, {
+            "client_id": client["client_id"],
+            "client_secret": client["client_secret"],
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        })
+    except TokenError as e:
+        if e.error in ("invalid_client", "unauthorized_client"):
+            die("Google no longer accepts the saved OAuth client config. "
+                "Run: gputty colab setup, then gputty colab login")
+        if e.status in (400, 401):
+            die(f"your Google sign-in has expired or was revoked. {LOGIN_HINT}")
+        die(f"couldn't refresh your Google sign-in: {e}")
     creds["access_token"] = tok["access_token"]
     creds["expiry"] = time.time() + tok.get("expires_in", 3600)
     write_private(CREDS_FILE, creds)
@@ -196,7 +228,7 @@ def api(method: str, path: str, body: dict | None = None, **params) -> dict:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req) as r:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
             text = r.read()
             return json.loads(text) if text else {}
     except urllib.error.HTTPError as e:
@@ -205,6 +237,8 @@ def api(method: str, path: str, body: dict | None = None, **params) -> dict:
             detail = json.loads(detail)["error"]["message"]
         except Exception:
             pass
+        if e.code == 401:
+            die(f"Google rejected your sign-in (it may have expired or been revoked). {LOGIN_HINT}")
         die(f"{method} {path} -> {e.code}: {detail}")
 
 
@@ -275,9 +309,10 @@ async def attach(rt: dict):
     async with websockets.connect(ws_url, additional_headers=headers, max_size=None, ping_interval=20) as ws:
         # The tty endpoint takes text, so decode keystrokes without splitting UTF-8 sequences.
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        outbox = Outbox(ws)
 
         def send(msg: dict):
-            asyncio.ensure_future(ws.send(json.dumps(msg)))
+            outbox.put(json.dumps(msg))
 
         def send_input(data: bytes):
             text = decoder.decode(data)
@@ -293,7 +328,10 @@ async def attach(rt: dict):
                 if isinstance(payload, dict) and isinstance(payload.get("data"), str):
                     write_stdout(payload["data"].encode())
 
-        detached = await interact(send_input, lambda cols, rows: send({"cols": cols, "rows": rows}), pump_output)
+        try:
+            detached = await interact(send_input, lambda cols, rows: send({"cols": cols, "rows": rows}), pump_output)
+        finally:
+            await outbox.close()
     rid = runtime_id(rt)
     if not detached:
         try:
@@ -346,7 +384,8 @@ def cmd_shell(args: list[str]):
     elif not new:
         for r in list_runtimes():
             spec = r.get("runtimeSpec", {})
-            if spec.get("variant") == variant and spec.get("accelerator", "NONE") == accelerator:
+            if (spec.get("variant") == variant and spec.get("accelerator", "NONE") == accelerator
+                    and spec.get("shape", "SHAPE_STANDARD") == shape):
                 rt = r
                 break
     if rt is None:
