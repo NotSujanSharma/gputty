@@ -36,9 +36,28 @@ pipx install gputty         # or with pipx
 uvx gputty --help           # or try it without installing
 ```
 
-Requires Python 3.10+ on Linux or macOS. Upgrade with `uv tool upgrade gputty` (or
+Requires Python 3.10+ on Linux, macOS or Windows. Upgrade with `uv tool upgrade gputty` (or
 `pipx upgrade gputty`). To run the latest unreleased code, install from Git instead:
 `uv tool install git+https://github.com/NotSujanSharma/gputty`.
+
+### Windows
+
+Use PowerShell in Windows Terminal with interactive input and output. For the Kaggle CLI's
+OAuth login, install gputty with Python 3.11 or later. WSL is optional.
+The Windows client uses the console's virtual terminal support and sends size changes
+to the remote shell. The remote Linux environment still provides Bash and tmux.
+
+```powershell
+uvx --from kaggle kaggle auth login
+gputty kaggle                 # start with a CPU session
+# After detaching with Enter then ~.
+gputty kaggle ls
+gputty kaggle rm (Read-Host "Session ID to stop")
+```
+
+Use the installed `gputty` command for all operations. Running `python -m gputty`
+can select a separate environment without the SDK. From a source checkout,
+`.\src\kaggle-win.cmd --gpu` runs the GPU command through uv.
 
 ## Google Colab
 
@@ -54,6 +73,11 @@ gputty colab rm              # release the runtime (or: rm <id> / rm --all)
 ```
 
 ## Kaggle
+
+The client checks `KAGGLE_API_TOKEN`, then `~/.kaggle/access_token`, then the official
+SDK for `~/.kaggle/credentials.json`. Windows installs the SDK with Python 3.11+.
+On Linux or macOS, add `--with "kagglesdk>=0.1.40"` to the uv install command for
+CLI OAuth. On Python 3.10, use the environment variable or the access token file.
 
 ```sh
 kaggle auth login            # once, via the official Kaggle CLI (or set KAGGLE_API_TOKEN)
@@ -119,18 +143,28 @@ disconnected. When a session ends, its files go with it, so save checkpoints som
 4. `server` just hands you the session's Jupyter URL. Kernels and their websockets work through
    the proxy; only the terminal websocket is blocked.
 
-Credentials and session URLs stay on your machine in `~/.config/gputty/` (mode 600).
+gputty saves Colab credentials and session URLs under `~/.config/gputty/` by default.
+On POSIX, new files use mode 600. On Windows, files inherit directory permissions.
+Keep this directory private. Kaggle manages its own login under `~/.kaggle/`.
 
 ## Development
 
 ```sh
 git clone https://github.com/NotSujanSharma/gputty && cd gputty
 uv run gputty --help          # run from source
+uv run python -m unittest discover -s tests -v
 uv build                      # build sdist + wheel into dist/
 ```
 
-Releases: bump `__version__` in `src/gputty/__init__.py`, commit, then push a matching `vX.Y.Z`
-tag. The release workflow builds the package, publishes it to PyPI and creates a GitHub release.
+CI builds and installs the wheel on Linux, macOS and Windows with Python 3.10, 3.12
+and 3.14. Tests use loopback WebSockets and simulated cloud endpoints. They require
+no account or GPU quota. For a live check, try arrow keys, Ctrl+C, a window resize,
+and detach and reconnect before stopping the test session.
+
+For releases, bump `__version__` in `src/gputty/__init__.py`, commit, then push a matching `vX.Y.Z`
+tag. The release workflow requires the CI matrix to pass, verifies the tag and creates
+a GitHub release. PyPI publishing also requires trusted publishing and the repository
+variable `PUBLISH_TO_PYPI` set to `true`.
 
 ## Disclaimer
 

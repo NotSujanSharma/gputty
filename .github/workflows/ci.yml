@@ -4,22 +4,39 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   smoke:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-26-intel, windows-latest]
         python: ["3.10", "3.12", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
       - run: uv build
-      - name: Smoke test the built wheel
+      - name: Test the installed wheel
+        shell: bash
         run: |
-          W=$(ls dist/*.whl)
-          uvx --python ${{ matrix.python }} --from "$W" gputty --version
-          uvx --python ${{ matrix.python }} --from "$W" gputty colab -h
-          uvx --python ${{ matrix.python }} --from "$W" gputty kaggle -h
-          uvx --python ${{ matrix.python }} --from "$W" --with pip python -c "import gputty.colab, gputty.kaggle"
+          set -eu
+          uv venv
+          uv pip install dist/*.whl
+          if [[ "${{ matrix.python }}" == "3.10" ]]; then
+            uv pip install 'websockets==13.0'
+          fi
+          uv pip check
+          uv run --no-sync gputty --version
+          uv run --no-sync gputty colab -h
+          uv run --no-sync gputty kaggle -h
+          uv run --no-sync python -c "import gputty.colab, gputty.kaggle"
+          uv run --no-sync python -m unittest discover -s tests -v
