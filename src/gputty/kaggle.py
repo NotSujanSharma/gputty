@@ -21,7 +21,8 @@ shell / server options:
   --no-internet     start the session without internet access
   --new             always start a new session
 
-Auth: KAGGLE_API_TOKEN, or ~/.kaggle/access_token (written by `kaggle auth login`).
+Auth: KAGGLE_API_TOKEN, ~/.kaggle/access_token, or the Kaggle CLI's
+~/.kaggle/credentials.json (requires kagglesdk for OAuth).
 While attached: press Enter then ~. to detach. The shell keeps running in tmux on the
 session; `gputty kaggle` reattaches to it, with its output, even after a dropped connection.
 The server URL embeds an access token: anyone with it controls the session.
@@ -42,7 +43,7 @@ from pathlib import Path
 # Kaggle's front end 404s some default urllib requests (seen with Python 3.14),
 # so every request carries our own User-Agent.
 from ._common import (
-    HTTP_TIMEOUT, USER_AGENT, Outbox, config_dir, die, info, interact, parse_command, write_private, write_stdout,
+    HTTP_TIMEOUT, USER_AGENT, Outbox, config_dir, die, info, interact, parse_command, require_terminal, write_private, write_stdout,
 )
 
 CONFIG_DIR = config_dir("kaggle", legacy="kaggle-term")
@@ -131,11 +132,32 @@ del __kaggle_term_boot
 
 def token() -> str:
     tok = os.environ.get("KAGGLE_API_TOKEN")
-    if tok:
+    if tok and tok.strip():
         return tok.strip()
-    path = Path.home() / ".kaggle" / "access_token"
-    if path.exists():
-        return path.read_text().strip()
+    directory = Path.home() / ".kaggle"
+    path = directory / "access_token"
+    if path.is_file():
+        legacy = path.read_text().strip()
+        if legacy:
+            return legacy
+    if (directory / "credentials.json").is_file():
+        # Let the official SDK handle OAuth token expiry and renewal.
+        try:
+            from kagglesdk.kaggle_client import KaggleClient
+            from kagglesdk.kaggle_creds import KaggleCredentials
+        except ImportError:
+            die("Kaggle CLI login requires kagglesdk on Python 3.11+. "
+                "Install it alongside gputty or set KAGGLE_API_TOKEN.")
+        try:
+            with KaggleClient() as client:
+                credentials = KaggleCredentials.load(client)
+                access = credentials.get_access_token() if credentials else None
+        except Exception as exc:
+            die(f"Kaggle login could not be loaded or refreshed ({type(exc).__name__}). "
+                "Check your connection or run kaggle auth login --force.")
+        if access:
+            return access
+        die("Kaggle CLI login is incomplete. Run kaggle auth login --force.")
     die("no Kaggle token. Run `kaggle auth login` or set KAGGLE_API_TOKEN")
 
 
@@ -380,13 +402,13 @@ def jmsg(msg_type: str, content: dict, session: str) -> dict:
 
 
 async def attach(s: dict):
-    import websockets
+    from websockets.asyncio.client import connect
 
     kid = shell_kernel(s)
     sess = uuid.uuid4().hex
     ws_url = s["url"].replace("https://", "wss://", 1) + f"/api/kernels/{kid}/channels?session_id={sess}"
 
-    async with websockets.connect(ws_url, max_size=None, ping_interval=20) as ws:
+    async with connect(ws_url, max_size=None, ping_interval=20) as ws:
         boot = jmsg("execute_request", {"code": BOOT, "silent": True, "store_history": False,
                                         "user_expressions": {}, "allow_stdin": False, "stop_on_error": True}, sess)
         await ws.send(json.dumps(boot))
@@ -508,8 +530,7 @@ def get_session(args: list[str]) -> dict:
 
 
 def cmd_shell(args: list[str]):
-    if not sys.stdin.isatty():
-        die("stdin is not a terminal")
+    require_terminal()
     s = get_session(args)
     try:
         asyncio.run(attach(s))

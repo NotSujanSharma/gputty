@@ -43,7 +43,7 @@ import webbrowser
 import zipfile
 
 from ._common import (
-    HTTP_TIMEOUT, Outbox, config_dir, die, info, interact, parse_command, write_private, write_stdout,
+    HTTP_TIMEOUT, Outbox, config_dir, die, info, interact, parse_command, require_terminal, write_private, write_stdout,
 )
 
 CONFIG_DIR = config_dir("colab", legacy="colab-term")
@@ -296,7 +296,7 @@ def create_runtime(variant: str, accelerator: str, shape: str) -> dict:
 # --------------------------------------------------------------------------- #
 
 async def attach(rt: dict):
-    import websockets
+    from websockets.asyncio.client import connect
 
     # Refresh to get a fresh proxy token.
     rt = api("GET", f"/v1beta/runtimes/{runtime_id(rt)}")
@@ -306,7 +306,7 @@ async def attach(rt: dict):
     headers = {**CLIENT_AGENT, "X-Colab-Runtime-Proxy-Token": conn["token"]}
 
     info(f"Connected to {describe(rt)}  (Enter ~. to detach)\r")
-    async with websockets.connect(ws_url, additional_headers=headers, max_size=None, ping_interval=20) as ws:
+    async with connect(ws_url, additional_headers=headers, max_size=None, ping_interval=20) as ws:
         # The tty endpoint takes text, so decode keystrokes without splitting UTF-8 sequences.
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         outbox = Outbox(ws)
@@ -375,8 +375,7 @@ def cmd_shell(args: list[str]):
             die(f"unknown option {a}")
         i += 1
 
-    if not sys.stdin.isatty():
-        die("stdin is not a terminal")
+    require_terminal()
 
     rt = None
     if want_id:

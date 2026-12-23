@@ -7,8 +7,6 @@ import os
 import shutil
 import signal
 import sys
-import termios
-import tty
 from pathlib import Path
 from typing import Awaitable, Callable, NoReturn
 
@@ -25,6 +23,13 @@ class Fatal(Exception):
 
 def die(msg: str) -> NoReturn:
     raise Fatal(msg)
+
+
+def require_terminal():
+    if not sys.stdin.isatty():
+        die("stdin is not a terminal")
+    if sys.platform == "win32" and not sys.stdout.isatty():
+        die("The Windows shell requires an interactive console for output.")
 
 
 def info(msg: str):
@@ -85,6 +90,12 @@ async def interact(
     the connection broke) when the remote side closes. Returns True if the user
     detached, False if the remote side ended the connection.
     """
+    if sys.platform == "win32":
+        from ._windows import relay
+        return await relay(_Escape(), send_input, send_resize, pump_output)
+
+    import termios
+    import tty
     loop = asyncio.get_running_loop()
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
@@ -163,7 +174,11 @@ class Outbox:
 
 
 def write_stdout(data: bytes):
-    os.write(sys.stdout.fileno(), data)
+    if sys.platform == "win32":
+        from ._windows import write_console
+        write_console(data)
+    else:
+        os.write(sys.stdout.fileno(), data)
 
 
 def parse_command(argv: list[str], default: str = "shell") -> tuple[str, list[str]]:
